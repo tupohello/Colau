@@ -1,0 +1,328 @@
+# .github/workflows/ios_simulation_experiment.yml
+name: iOS Simulation Research Environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_minutes:
+        description: 'Session duration in minutes (1-300)'
+        required: false
+        default: '60'
+        type: number
+
+env:
+  NOVNC_PORT: '6080'
+  VNC_PORT:   '5900'
+
+jobs:
+  research-session:
+    name: iOS Device Simulation
+    runs-on: macos-15
+    timeout-minutes: 310
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate session config
+        id: cfg
+        run: |
+          DURATION="${{ github.event.inputs.session_minutes }}"
+          DURATION="${DURATION:-60}"
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -lt 1 ] || [ "$DURATION" -gt 300 ]; then
+            DURATION=60
+          fi
+          echo "duration=$DURATION" >> "$GITHUB_OUTPUT"
+          echo "Session: ${DURATION} minutes"
+
+      - name: Log environment
+        run: |
+          echo "OS      : $(sw_vers -productName) $(sw_vers -productVersion)"
+          echo "Arch    : $(uname -m)"
+          echo "CPU     : $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo 'Apple Silicon')"
+          echo "Xcode   : $(xcodebuild -version | head -1)"
+          xcrun simctl list runtimes | grep iOS || true
+
+      - name: Install websockify
+        run: |
+          pip3 install -q websockify --break-system-packages 2>/dev/null \
+            || pip3 install -q websockify --user
+          python3 -c "import websockify; print('websockify OK')"
+
+      - name: Clone noVNC
+        run: git clone --depth=1 -q https://github.com/novnc/noVNC.git /tmp/novnc
+
+      - name: Install cloudflared
+        run: |
+          ARCH=$(uname -m)
+          [ "$ARCH" = "arm64" ] && CF_ARCH="arm64" || CF_ARCH="amd64"
+          curl -sSfL \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${CF_ARCH}.tgz" \
+            -o /tmp/cf.tgz
+          tar xzf /tmp/cf.tgz -C /tmp
+          chmod +x /tmp/cloudflared
+          /tmp/cloudflared --version
+
+      - name: Write Python VNC server
+        run: |
+          cat > /tmp/vnc_server.py << 'PYEOF'
+          import socket, struct, threading, subprocess, sys, os, time
+
+          WIDTH  = 1280
+          HEIGHT = 800
+          PORT   = int(sys.argv[1]) if len(sys.argv) > 1 else 5900
+
+          def grab_screen():
+              try:
+                  subprocess.run(
+                      ['screencapture', '-x', '-t', 'png', '/tmp/_sc.png'],
+                      capture_output=True, timeout=5
+                  )
+                  with open('/tmp/_sc.png', 'rb') as f:
+                      raw = f.read()
+                  # Quick decode to raw BGRA via sips
+                  subprocess.run(
+                      ['sips', '-s', 'format', 'bmp', '/tmp/_sc.png',
+                       '--out', '/tmp/_sc.bmp'],
+                      capture_output=True, timeout=5
+                  )
+                  with open('/tmp/_sc.bmp', 'rb') as f:
+                      bmp = f.read()
+                  # BMP pixel data starts at offset stored at bytes 10-13
+                  offset = struct.unpack_from('<I', bmp, 10)[0]
+                  bw     = struct.unpack_from('<i', bmp, 18)[0]
+                  bh     = abs(struct.unpack_from('<i', bmp, 22)[0])
+                  pixels = bmp[offset:]
+                  # BMP is bottom-up; flip rows and pad/crop to WIDTH x HEIGHT
+                  row_bytes = bw * 4
+                  rows = [pixels[i*row_bytes:(i+1)*row_bytes] for i in range(bh-1, -1, -1)]
+                  frame = b''.join(rows[:HEIGHT])
+                  # Pad if smaller
+                  needed = WIDTH * HEIGHT * 4
+                  if len(frame) < needed:
+                      frame += b'\x18\x18\x18\x00' * ((needed - len(frame)) // 4)
+                  return frame[:needed]
+              except Exception:
+                  return b'\x18\x18\x18\x00' * (WIDTH * HEIGHT)
+
+          def handle(conn):
+              try:
+                  # RFB handshake
+                  conn.send(b'RFB 003.008\n')
+                  conn.recv(12)
+
+                  # Security: None (type 1) — no password needed
+                  conn.send(struct.pack('BB', 1, 1))
+                  conn.recv(1)
+                  conn.send(struct.pack('!I', 0))   # SecurityResult OK
+
+                  conn.recv(1)                       # ClientInit (shared flag)
+
+                  # ServerInit
+                  pf   = struct.pack('!BBBBHHHBBBxxx', 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+                  name = b'iOS Simulator'
+                  conn.send(
+                      struct.pack('!HH', WIDTH, HEIGHT) + pf +
+                      struct.pack('!I', len(name)) + name
+                  )
+
+                  frame = grab_screen()
+                  last  = time.time()
+
+                  while True:
+                      hdr = conn.recv(1)
+                      if not hdr:
+                          break
+                      t = hdr[0]
+
+                      if t == 3:   # FramebufferUpdateRequest
+                          data = conn.recv(9)
+                          incr = data[0]
+                          now  = time.time()
+                          if not incr or now - last > 1.0:
+                              frame = grab_screen()
+                              last  = now
+                          conn.send(b'\x00\x00\x00\x01' +
+                                    struct.pack('!HHHHi', 0, 0, WIDTH, HEIGHT, 0) +
+                                    frame)
+                      elif t == 4:   # KeyEvent
+                          conn.recv(7)
+                      elif t == 5:   # PointerEvent
+                          conn.recv(5)
+                      elif t == 2:   # SetEncodings
+                          n = struct.unpack('!xH', conn.recv(3))[0]
+                          conn.recv(n * 4)
+                      elif t == 0:   # SetPixelFormat
+                          conn.recv(19)
+                      else:
+                          break
+              except Exception:
+                  pass
+              finally:
+                  conn.close()
+
+          srv = socket.socket()
+          srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          srv.bind(('0.0.0.0', PORT))
+          srv.listen(10)
+          print(f'VNC (no-auth, screencapture) listening on :{PORT}', flush=True)
+          while True:
+              c, _ = srv.accept()
+              threading.Thread(target=handle, args=(c,), daemon=True).start()
+          PYEOF
+          echo "VNC server script written"
+
+      - name: Start Python VNC server
+        run: |
+          # Kill any existing VNC service on port 5900 to avoid auth conflicts
+          sudo launchctl unload \
+            /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true
+          sudo pkill -f ARDAgent 2>/dev/null || true
+          sleep 1
+
+          # Start our no-auth Python VNC server
+          python3 /tmp/vnc_server.py "$VNC_PORT" > /tmp/vnc.log 2>&1 &
+          VNC_PY_PID=$!
+          echo "VNC_PY_PID=$VNC_PY_PID" >> "$GITHUB_ENV"
+          sleep 2
+
+          kill -0 "$VNC_PY_PID" 2>/dev/null \
+            && echo "Python VNC running (PID $VNC_PY_PID) on :${VNC_PORT}" \
+            || { echo "VNC failed to start"; cat /tmp/vnc.log; exit 1; }
+
+          lsof -i :"$VNC_PORT" | grep LISTEN
+
+      - name: Create iPhone 15 Pro Max simulator
+        id: sim
+        run: |
+          RUNTIME=$(xcrun simctl list runtimes -j | python3 -c "
+          import json,sys
+          avail=[r for r in json.load(sys.stdin).get('runtimes',[])
+                 if 'iOS' in r.get('name','') and r.get('isAvailable',False)]
+          if not avail: sys.exit(1)
+          print(sorted(avail,key=lambda r:r.get('version','0'))[-1]['identifier'])
+          ")
+          echo "Runtime: $RUNTIME"
+
+          UDID=""
+          for DT in \
+            "com.apple.CoreSimulator.SimDeviceType.iPhone-15-Pro-Max" \
+            "com.apple.CoreSimulator.SimDeviceType.iPhone-15-Pro" \
+            "com.apple.CoreSimulator.SimDeviceType.iPhone-15"; do
+            UDID=$(xcrun simctl create "iPhone 15 Pro Max" "$DT" "$RUNTIME" 2>/dev/null || true)
+            [ -n "$UDID" ] && { echo "Device: $DT"; break; }
+          done
+
+          [ -n "$UDID" ] || { echo "Failed to create simulator"; exit 1; }
+          echo "UDID: $UDID"
+          echo "udid=$UDID"     >> "$GITHUB_OUTPUT"
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+
+      - name: Boot simulator
+        run: |
+          UDID="${{ steps.sim.outputs.udid }}"
+          xcrun simctl boot "$UDID"
+
+          STATE=""
+          for i in $(seq 1 45); do
+            STATE=$(xcrun simctl list devices -j | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin); u=sys.argv[1]
+          for devs in d.get('devices',{}).values():
+            for dev in devs:
+              if dev.get('udid')==u:
+                print(dev.get('state','')); sys.exit(0)
+          " "$UDID" 2>/dev/null || true)
+            echo "  [$i/45] state=${STATE:-?}"
+            [ "$STATE" = "Booted" ] && break
+            sleep 2
+          done
+
+          [ "$STATE" = "Booted" ] || { echo "Boot timeout"; exit 1; }
+          open -a Simulator
+          sleep 5
+          echo "Simulator open"
+
+      - name: Start websockify bridge
+        run: |
+          if command -v websockify &>/dev/null; then
+            websockify --web=/tmp/novnc --log-file=/tmp/ws.log \
+              "$NOVNC_PORT" localhost:"$VNC_PORT" &
+          else
+            python3 -m websockify --web=/tmp/novnc --log-file=/tmp/ws.log \
+              "$NOVNC_PORT" localhost:"$VNC_PORT" &
+          fi
+          WS_PID=$!
+          echo "WS_PID=$WS_PID" >> "$GITHUB_ENV"
+          sleep 3
+          kill -0 "$WS_PID" 2>/dev/null \
+            && echo "websockify up (PID $WS_PID)" \
+            || { echo "websockify failed"; cat /tmp/ws.log; exit 1; }
+
+      - name: Open cloudflared tunnel
+        id: tunnel
+        run: |
+          /tmp/cloudflared tunnel \
+            --url "http://localhost:${NOVNC_PORT}" \
+            --logfile /tmp/cf.log \
+            --no-autoupdate &
+          CF_PID=$!
+          echo "CF_PID=$CF_PID" >> "$GITHUB_ENV"
+
+          TUNNEL_URL=""
+          for i in $(seq 1 40); do
+            TUNNEL_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' \
+              /tmp/cf.log 2>/dev/null | head -1 || true)
+            [ -n "$TUNNEL_URL" ] && break
+            sleep 2
+          done
+
+          [ -n "$TUNNEL_URL" ] || { echo "Tunnel failed"; cat /tmp/cf.log; exit 1; }
+          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+
+          printf '\n══════════════════════════════════════════\n'
+          printf '  Session Ready\n'
+          printf '──────────────────────────────────────────\n'
+          printf '  URL    : %s/vnc.html\n' "$TUNNEL_URL"
+          printf '  Auth   : NONE (connect truc tiep)\n'
+          printf '  Device : iPhone 15 Pro Max Simulator\n'
+          printf '══════════════════════════════════════════\n'
+
+      - name: Maintain session
+        run: |
+          DURATION="${{ steps.cfg.outputs.duration }}"
+          UDID="${{ steps.sim.outputs.udid }}"
+          TUNNEL="${{ steps.tunnel.outputs.tunnel_url }}"
+          DEADLINE=$(( $(date +%s) + DURATION * 60 ))
+          echo "Active for ${DURATION}m — ${TUNNEL}/vnc.html"
+
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            REMAINING=$(( (DEADLINE - $(date +%s)) / 60 ))
+            STATE=$(xcrun simctl list devices -j 2>/dev/null | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          for devs in d.get('devices',{}).values():
+            for dev in devs:
+              if dev.get('udid')=='$UDID':
+                print(dev.get('state','Unknown')); sys.exit(0)
+          print('Unknown')
+          " 2>/dev/null || echo "Unknown")
+            echo "[$(date '+%H:%M:%S')] sim=${STATE} remaining=${REMAINING}m"
+            [ "$STATE" = "Shutdown" ] && {
+              xcrun simctl boot "$UDID" 2>/dev/null || true
+              open -a Simulator
+            }
+            sleep 30
+          done
+          echo "Session complete"
+
+      - name: Teardown
+        if: always()
+        run: |
+          kill "$CF_PID"      2>/dev/null || true
+          kill "$WS_PID"      2>/dev/null || true
+          kill "$VNC_PY_PID"  2>/dev/null || true
+          xcrun simctl shutdown "$SIM_UDID" 2>/dev/null || true
+          xcrun simctl delete   "$SIM_UDID" 2>/dev/null || true
+          echo "Done"
